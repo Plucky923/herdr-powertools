@@ -124,11 +124,18 @@ export function retryMedia(doc, path, cx) {
   pump(state, cx);
 }
 
-export async function closeMedia(doc) {
+export async function closeMedia(doc, renderContext) {
   const state = documents.get(doc);
   if (!state) return;
   documents.delete(doc);
   state.queue = [];
   state.references.clear();
-  await discardAll(removeEntries(state, new Set()));
+  const dirs = removeEntries(state, new Set());
+  if (!dirs.length) return;
+  if (renderContext) {
+    // Capture the old directories now. A later preview can own this document again.
+    renderContext.spawn(async cx => { await cx.sleep(0); await discardAll(dirs); }, { owner: null });
+  } else {
+    await discardAll(dirs);
+  }
 }

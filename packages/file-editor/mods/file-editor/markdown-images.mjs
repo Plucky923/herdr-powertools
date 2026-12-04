@@ -1,4 +1,4 @@
-import { fromMarkdown } from "./vendor/markdown-parser.mjs";
+import { fromMarkdown, toMarkdown } from "./vendor/markdown-parser.mjs";
 
 // The same raster extensions as the editor's image preview in preview.js.
 const RASTER = /\.(png|jpe?g|gif|webp|bmp|ico|icns|tiff?|hei[cf]|avif)$/i;
@@ -33,16 +33,22 @@ function standaloneImage(paragraph, definitions) {
   return { type: "image", path, alt, ...(href ? { href } : {}) };
 }
 
+function footnoteLabel(reference) {
+  const children = [{ type: "text", value: `[${reference.identifier}]` }];
+  return toMarkdown({ type: "root", children: [{ type: "paragraph", children }] }).trimEnd();
+}
+
 export function imageBlockPlan(text) {
   const bom = text.charCodeAt(0) === 0xfeff ? 1 : 0;
   const document = fromMarkdown(text.slice(bom));
   const range = node => [node.position.start.offset + bom, node.position.end.offset + bom];
-  const definitions = new Map(), references = [];
+  const definitions = new Map(), footnotes = new Map(), references = [];
   const pending = [...document.children].reverse();
   while (pending.length) {
     const node = pending.pop();
     if (node.type === "definition" && !definitions.has(node.identifier)) definitions.set(node.identifier, node);
-    if (node.type === "linkReference" || node.type === "imageReference") references.push(node);
+    if (node.type === "footnoteDefinition" && !footnotes.has(node.identifier)) footnotes.set(node.identifier, node);
+    if (node.type === "linkReference" || node.type === "imageReference" || node.type === "footnoteReference") references.push(node);
     if (node.children) for (let i = node.children.length - 1; i >= 0; i--) pending.push(node.children[i]);
   }
 
@@ -55,27 +61,34 @@ export function imageBlockPlan(text) {
   }
   if (!images.length) return { blocks: [], definitions: [] };
 
-  const blocks = [], definitionRanges = [], indexes = new Map();
+  const blocks = [], definitionTexts = [], indexes = new Map();
   let cursor = 0;
   function appendText(start, end) {
     if (start >= end) return;
-    const outside = new Set();
+    const outside = new Set(), footnoteLabels = [];
     while (cursor < references.length && range(references[cursor])[0] < end) {
       const reference = references[cursor++];
       const [first, last] = range(reference);
       if (first < start || last > end) continue;
-      const key = reference.identifier, definition = definitions.get(key);
+      const isFootnote = reference.type === "footnoteReference", key = reference.identifier;
+      const definition = (isFootnote ? footnotes : definitions).get(key);
       if (!definition) continue;
       const [definitionStart, definitionEnd] = range(definition);
       if (definitionStart >= start && definitionEnd <= end) continue;
-      // Each native text view has its own Markdown reference scope.
+      if (isFootnote) {
+        // A visible footnote definition stays in its own source block.
+        footnoteLabels.push([first, last, footnoteLabel(reference)]);
+        continue;
+      }
+      // Each TextView has its own scope. Prepend the document's first definition ahead of any duplicate in this block.
       if (!indexes.has(key)) {
-        indexes.set(key, definitionRanges.length);
-        definitionRanges.push([definitionStart, definitionEnd]);
+        indexes.set(key, definitionTexts.length);
+        definitionTexts.push(toMarkdown({ type: "root", children: [definition] }));
       }
       outside.add(indexes.get(key));
     }
-    blocks.push({ type: "text", start, end, ...(outside.size ? { definitions: [...outside] } : {}) });
+    blocks.push({ type: "text", start, end, ...(outside.size ? { definitions: [...outside] } : {}),
+      ...(footnoteLabels.length ? { footnotes: footnoteLabels } : {}) });
   }
 
   let offset = 0;
@@ -85,5 +98,5 @@ export function imageBlockPlan(text) {
     offset = image.end;
   }
   appendText(offset, text.length);
-  return { blocks, definitions: definitionRanges };
+  return { blocks, definitions: definitionTexts };
 }

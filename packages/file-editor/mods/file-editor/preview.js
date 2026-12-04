@@ -215,7 +215,8 @@ async function raster(source, dir, inlineFormat = null) {
       const detected = /format:\s*(\w+)/.exec(output)?.[1];
       if (width && height && (!inlineFormat || detected === inlineFormat)) {
         sizeLimit(width, height);
-        await checked("sips", ["-s", "format", "png", "-Z", "2400", source, "--out", file], { timeout: 8000 });
+        const resize = Math.max(width, height) > 2400 ? ["-Z", "2400"] : [];
+        await checked("sips", ["-s", "format", "png", ...resize, source, "--out", file], { timeout: 8000 });
         const { width: displayWidth, height: displayHeight } = await pngSize(file);
         return { file, asset: asset(file), width, height, displayWidth, displayHeight };
       }

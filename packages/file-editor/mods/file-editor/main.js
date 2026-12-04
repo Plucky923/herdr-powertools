@@ -37,7 +37,9 @@ import * as fieldKeys from "./fieldkeys.js";
 import * as previews from "./preview.js";
 import { formatShortcut } from "./shortcut.js";
 import { readImageBlocks } from "./markdown-preview-input.js";
+import { blockDisplayOffset } from "./markdown-blocks.js";
 import { closeMedia, mediaFor, prepareMedia, retryMedia } from "./markdown-media.js";
+import { markdownSelection } from "./markdown-selection.js";
 
 const MOD = "file-editor";
 // The pane's name while it shows no file.
@@ -439,13 +441,14 @@ export default class FileEditor extends View {
   refreshMarkdown(d, cx, force) {
     const source = d.text;
     const previous = d.markdownPreview;
-    if (previous?.source === source && !(previous.error && force)) {
+    if (previous?.source === source && !(force && (previous.error || previous.nodeUnavailable))) {
       if (previous.paths?.length) prepareMedia(d, previous.paths, cx, force);
       return;
     }
     const links = edit.markdownLinks(source);
     const display = links?.text ?? source;
     const preview = d.markdownPreview = { source, links, paths: null, blocks: null, error: null };
+    if (d === this.doc()) this.indexPreviewMatches(d);
     if (!display.includes("![") || app()?.platform === "windows") {
       if (previous) closeMedia(d);
       return;
@@ -462,8 +465,10 @@ export default class FileEditor extends View {
       await step(cx);
       if (!this.docs.includes(d) || !d.preview || d.markdownPreview !== preview || d.text !== source) return;
       preview.error = result.error;
+      preview.nodeUnavailable = result.blocks === null;
       preview.paths = (result.blocks ?? []).filter(block => block.type === "image").map(block => block.path);
       if (preview.paths.length) preview.blocks = result.blocks;
+      if (d === this.doc()) this.indexPreviewMatches(d);
       prepareMedia(d, preview.paths, cx, force);
       cx.notify();
     });
@@ -896,6 +901,17 @@ export default class FileEditor extends View {
       f.at = from < 0 ? 0 : from;
       this.at(d, f.matches[f.at]);
     }
+    this.indexPreviewMatches(d);
+  }
+
+  indexPreviewMatches(d) {
+    const f = this.find;
+    f.highlights = null;
+    if (!d?.preview || !f.open || !f.matches.length) return;
+    const preview = d.markdownPreview?.source === d.text ? d.markdownPreview : null;
+    const length = (preview?.links?.text ?? d.text).length;
+    const blocks = preview?.blocks ?? [{ type: "text", start: 0, end: length }];
+    f.highlights = edit.previewHighlights(blocks, f.matches, f.at, LIT_MOST, preview?.links);
   }
 
   // Another file is shown: the find bar's matches are of it.
@@ -915,6 +931,7 @@ export default class FileEditor extends View {
     else { at = n - 1; while (at > 0 && f.matches[at].end > sel.start) at--; if (f.matches[at].end > sel.start) at = n - 1; }
     f.at = at;
     this.at(d, f.matches[at]);
+    this.indexPreviewMatches(d);
   }
 
   // The keyboard goes to the text, with the current match selected: there it shows. From the
@@ -1110,7 +1127,7 @@ export default class FileEditor extends View {
           }
           if (d.markdownPreview && kind !== "markdown") {
             d.markdownPreview = null;
-            closeMedia(d);
+            closeMedia(d, cx);
           }
           d.kind = kind; d.markdown = kind === "markdown";
           if (!kind) d.preview = false;
@@ -1218,6 +1235,26 @@ export default class FileEditor extends View {
       .child(label);
   }
 
+  previewButton(t, d) {
+    const label = d.preview ? "Edit" : "Preview";
+    const tip = hint(d.preview ? "Back to the text" : "Show it rendered", "preview");
+    const button = this.button(t, "fe-preview", label, tip, cx => {
+      const press = this.previewEditPress;
+      this.previewEditPress = null;
+      if (d.preview && press?.doc === d) this.unpreview(d, press.place, cx);
+      else this.command("preview", cx);
+    }, { on: d.preview });
+    if (!d.preview || d.kind !== "markdown") return button;
+    // Pressing Edit clears the native selection before the click is delivered.
+    return button.on_mouse_down("left", () => { this.previewEditPress = { doc: d, place: d.place }; })
+      .on_window_mouse_up("left", (_event, cx) => {
+        const press = this.previewEditPress;
+        if (press?.doc === d) cx.timer.after(0, () => {
+          if (this.previewEditPress === press) this.previewEditPress = null;
+        });
+      });
+  }
+
   strip(t, d) {
     const labels = this.labels ??= edit.tabLabels(this.docs);
     return h_flex().id("fe-strip").h(36).flex_none().pl(6).pr(8).gap(2).items_center().border_b(1).border_color(t.border).bg(t.background)
@@ -1246,7 +1283,7 @@ export default class FileEditor extends View {
         })))
       .when(Boolean(d?.state), el => el
         .when(!d.preview, el => el.child(this.button(t, "fe-wrap", "Wrap", hint(d.wrap ? "Long lines wrap: scroll them sideways instead" : "Long lines scroll sideways: wrap them instead", "wrap"), cx => this.command("wrap", cx), { on: d.wrap })))
-        .when(Boolean(d.kind), el => el.child(this.button(t, "fe-preview", d.preview ? "Edit" : "Preview", hint(d.preview ? "Back to the text" : "Show it rendered", "preview"), cx => this.command("preview", cx), { on: d.preview })))
+        .when(Boolean(d.kind), el => el.child(this.previewButton(t, d)))
         .when(d.diff.marks.length > 0 && !d.preview, el => el.child(this.button(t, "fe-changes", `±${d.diff.marks.length}`,
           hint(`${d.diff.marks.length === 1 ? "1 change" : `${d.diff.marks.length} changes`} since the last commit: go to the next`, "next-change"), cx => this.command("next-change", cx))))
         .child(this.button(t, "fe-find", "Find", hint("Find in this file", "find"), cx => this.command("find", cx), { on: this.find.open }))
@@ -1348,21 +1385,30 @@ export default class FileEditor extends View {
     const links = preview?.links;
     const source = links?.text ?? d.text;
     const blocks = preview?.blocks;
+    const selection = markdownSelection(d, blocks, links);
     if (!blocks) {
-      const text = this.markdownText(t, d, links, source, 0, source.length);
+      const text = this.markdownText(t, d, { text: source, start: 0, end: source.length }, selection);
       if (!preview?.error) return text;
       return v_flex().gap(8)
         .child(h_flex().items_center().gap(8).child(div().text_color(t.muted).child(preview.error))
           .child(this.button(t, "fe-md-retry", "Retry images", "Reload Markdown images", cx => this.refreshMarkdown(d, cx, true))))
         .child(text);
     }
+    // Draw after native pointer dispatch so both sides of each image keep their window selection.
+    const redrawSelection = cx => cx.timer.after(0, cx => {
+      if (this.doc() === d && selection.current()) cx.notify();
+    });
     return v_flex().id(`fe-md-page-${d.n}`).w_full().min_w(0).gap(8)
+      .on_mouse_down("left", event => selection.press(event))
+      .on_mouse_down_out(event => selection.pressOutside(event))
+      .on_window_mouse_move((event, cx) => { if (selection.move(event)) redrawSelection(cx); })
+      .on_window_mouse_up("left", (_event, cx) => { if (selection.release()) redrawSelection(cx); })
       .on_size_change((size, cx) => {
         const width = Math.floor(size.width / (settings().zoom || 1));
         if (width > 0 && width !== this.markdownWidth) { this.markdownWidth = width; cx.notify(); }
       })
       .children(blocks.map(block => {
-        if (block.type === "text") return this.markdownText(t, d, links, block.text, block.start, block.end).scrollable(false);
+        if (block.type === "text") return this.markdownText(t, d, block, selection).scrollable(false);
         const media = mediaFor(d, block.path);
         const label = block.alt || block.path;
         let figure = div().id(`fe-md-figure-${d.n}-${block.start}`).min_w(0).flex_none();
@@ -1371,37 +1417,25 @@ export default class FileEditor extends View {
           .child(div().text_color(t.muted).child(label + " — " + media.error))
           .when(media.retryable, el => el.child(this.button(t, `fe-md-retry-${d.n}-${block.start}`, "Retry",
             "Reload this image", cx => retryMedia(d, block.path, cx)))));
-        const natural = media.displayWidth || media.width || 300;
+        const natural = Math.min(media.width, media.displayWidth);
         const width = Math.min(this.markdownWidth || 600, natural);
-        const height = width * (media.displayHeight || media.height || 150) / natural;
+        const height = width * media.displayHeight / media.displayWidth;
         figure = figure.child(image(media.asset).w(width).h(height)).tooltip(label);
         if (block.href && /^https?:\/\//i.test(block.href)) figure = figure.cursor_pointer().on_click((_event, cx) => openWeb(block.href, cx));
         return figure;
       }));
   }
 
-  markdownText(t, d, links, text, from, to) {
+  markdownText(t, d, block, selection) {
+    const { text, start: from } = block;
     let view = TextView.markdown(`fe-md-${d.n}-${from}`, text).raw_html(false).selectable(true)
       .on_selection_change(s => {
-        if (!this.docs.includes(d)) return;
-        const original = pos => {
-          const offset = Math.min(from + pos, to);
-          return links?.source(offset) ?? offset;
-        };
-        d.place = s?.range ? { start: original(s.range.start), end: original(s.range.end) } : null;
-        d.picked = s?.text ?? "";
+        if (this.doc() === d) selection.report(block, s);
       });
-    const f = this.find;
-    if (!f.open || f.error || !this.query.value()) return view;
-    const n = Math.min(f.matches.length, LIT_MOST);
-    const light = (m, color) => {
-      const start = Math.max(from, links?.start(m.start) ?? m.start);
-      const end = Math.min(to, links?.end(m.end) ?? m.end);
-      if (end > start) view = view.highlight_range(start - from, end - from, color);
-    };
-    for (let i = 0; i < n; i++) if (i !== f.at) light(f.matches[i], t.selection);
-    const m = f.matches[f.at];
-    if (m) light(m, tint(t.ansi3, "66"));
+    if (this.find.open) for (const mark of this.find.highlights?.get(from) ?? []) {
+      const color = mark.active ? tint(t.ansi3, "66") : t.selection;
+      view = view.highlight_range(blockDisplayOffset(block, mark.start), blockDisplayOffset(block, mark.end), color);
+    }
     return view;
   }
 
