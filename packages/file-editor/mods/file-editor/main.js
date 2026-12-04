@@ -36,6 +36,8 @@ import * as remote from "./remote.js";
 import * as fieldKeys from "./fieldkeys.js";
 import * as previews from "./preview.js";
 import { formatShortcut } from "./shortcut.js";
+import { readImageBlocks } from "./markdown-preview-input.js";
+import { closeMedia, mediaFor, prepareMedia, retryMedia } from "./markdown-media.js";
 
 const MOD = "file-editor";
 // The pane's name while it shows no file.
@@ -175,6 +177,10 @@ export default class FileEditor extends View {
     if (this.menu) return;
     this.store();
     if (this.tab) this.say(null);
+    await Promise.all(this.docs.filter(d => d.markdownPreview).map(d => {
+      d.markdownPreview = null;
+      return closeMedia(d);
+    }));
     await Promise.all(this.docs.map(d => previews.discard(d.media?.dir)));
   }
 
@@ -430,18 +436,45 @@ export default class FileEditor extends View {
     });
   }
 
+  refreshMarkdown(d, cx, force) {
+    const source = d.text;
+    const previous = d.markdownPreview;
+    if (previous?.source === source && !(previous.error && force)) {
+      if (previous.paths?.length) prepareMedia(d, previous.paths, cx, force);
+      return;
+    }
+    const links = edit.markdownLinks(source);
+    const display = links?.text ?? source;
+    const preview = d.markdownPreview = { source, links, paths: null, blocks: null, error: null };
+    if (!display.includes("![") || app()?.platform === "windows") {
+      if (previous) closeMedia(d);
+      return;
+    }
+    // A parse owns its temporary draft until its local process finishes, even after the pane closes.
+    const parsed = new Promise(resolve => {
+      cx.spawn(async () => {
+        try { resolve({ blocks: await readImageBlocks(display) }); }
+        catch (error) { resolve({ error: String(error?.message ?? error) }); }
+      }, { owner: null });
+    });
+    cx.spawn(async cx => {
+      const result = await parsed;
+      await step(cx);
+      if (!this.docs.includes(d) || !d.preview || d.markdownPreview !== preview || d.text !== source) return;
+      preview.error = result.error;
+      preview.paths = (result.blocks ?? []).filter(block => block.type === "image").map(block => block.path);
+      if (preview.paths.length) preview.blocks = result.blocks;
+      prepareMedia(d, preview.paths, cx, force);
+      cx.notify();
+    });
+  }
+
   // Text previews use the draft. Raster and PDF data is refreshed when the file changes.
   refreshPreview(d, cx, force = false) {
     const { kind, path, on, text } = d, binary = previews.binary(kind);
     if (!this.docs.includes(d) || (!binary && (!d.preview || !d.state))) return;
     if (kind === "csv") { this.loadCsv(d); return; }
-    if (kind === "markdown") {
-      if (d.markdownSource !== text) {
-        d.markdownSource = text;
-        d.markdownLinks = edit.markdownLinks(text);
-      }
-      return;
-    }
+    if (kind === "markdown") return this.refreshMarkdown(d, cx, force);
     if (!binary && kind !== "svg" && kind !== "html") return;
     if (d.previewJob) {
       if ((force && kind !== "image") || path !== d.previewJob.path || kind !== d.previewJob.kind || (!binary && text !== d.previewJob.text)) d.previewAgain = true;
@@ -784,6 +817,7 @@ export default class FileEditor extends View {
   }
 
   releaseDoc(d) {
+    if (d.markdownPreview) closeMedia(d);
     d.state?.release();
     d.csvScroll?.release();
     previews.discard(d.media?.dir);
@@ -826,6 +860,10 @@ export default class FileEditor extends View {
   // editor is not drawn yet, so that waits a moment (it also has to be drawn to scroll).
   unpreview(d, range, cx) {
     if (!d?.preview) return;
+    if (d.markdownPreview) {
+      d.markdownPreview = null;
+      closeMedia(d);
+    }
     this.finishCsv(d, cx);
     d.preview = false; d.place = null;
     this.store();
@@ -1070,6 +1108,10 @@ export default class FileEditor extends View {
               cx.notify();
             });
           }
+          if (d.markdownPreview && kind !== "markdown") {
+            d.markdownPreview = null;
+            closeMedia(d);
+          }
           d.kind = kind; d.markdown = kind === "markdown";
           if (!kind) d.preview = false;
         }
@@ -1302,19 +1344,60 @@ export default class FileEditor extends View {
   // are lit, the one it is at in the theme's yellow: no more than LIT_MOST of them, and found
   // by search(), never here.
   page(t, d) {
-    const links = d.markdownSource === d.text ? d.markdownLinks : null;
-    let view = TextView.markdown(`fe-md-${d.n}`, links?.text ?? d.text).raw_html(false).selectable(true)
+    const preview = d.markdownPreview?.source === d.text ? d.markdownPreview : null;
+    const links = preview?.links;
+    const source = links?.text ?? d.text;
+    const blocks = preview?.blocks;
+    if (!blocks) {
+      const text = this.markdownText(t, d, links, source, 0, source.length);
+      if (!preview?.error) return text;
+      return v_flex().gap(8)
+        .child(h_flex().items_center().gap(8).child(div().text_color(t.muted).child(preview.error))
+          .child(this.button(t, "fe-md-retry", "Retry images", "Reload Markdown images", cx => this.refreshMarkdown(d, cx, true))))
+        .child(text);
+    }
+    return v_flex().id(`fe-md-page-${d.n}`).w_full().min_w(0).gap(8)
+      .on_size_change((size, cx) => {
+        const width = Math.floor(size.width / (settings().zoom || 1));
+        if (width > 0 && width !== this.markdownWidth) { this.markdownWidth = width; cx.notify(); }
+      })
+      .children(blocks.map(block => {
+        if (block.type === "text") return this.markdownText(t, d, links, block.text, block.start, block.end).scrollable(false);
+        const media = mediaFor(d, block.path);
+        const label = block.alt || block.path;
+        let figure = div().id(`fe-md-figure-${d.n}-${block.start}`).min_w(0).flex_none();
+        if (!media) return figure.text_color(t.muted).child(label);
+        if (media.error) return figure.child(h_flex().gap(8).items_center()
+          .child(div().text_color(t.muted).child(label + " — " + media.error))
+          .when(media.retryable, el => el.child(this.button(t, `fe-md-retry-${d.n}-${block.start}`, "Retry",
+            "Reload this image", cx => retryMedia(d, block.path, cx)))));
+        const natural = media.displayWidth || media.width || 300;
+        const width = Math.min(this.markdownWidth || 600, natural);
+        const height = width * (media.displayHeight || media.height || 150) / natural;
+        figure = figure.child(image(media.asset).w(width).h(height)).tooltip(label);
+        if (block.href && /^https?:\/\//i.test(block.href)) figure = figure.cursor_pointer().on_click((_event, cx) => openWeb(block.href, cx));
+        return figure;
+      }));
+  }
+
+  markdownText(t, d, links, text, from, to) {
+    let view = TextView.markdown(`fe-md-${d.n}-${from}`, text).raw_html(false).selectable(true)
       .on_selection_change(s => {
         if (!this.docs.includes(d)) return;
-        d.place = s?.range ? { start: links?.source(s.range.start) ?? s.range.start, end: links?.source(s.range.end) ?? s.range.end } : null;
+        const original = pos => {
+          const offset = Math.min(from + pos, to);
+          return links?.source(offset) ?? offset;
+        };
+        d.place = s?.range ? { start: original(s.range.start), end: original(s.range.end) } : null;
         d.picked = s?.text ?? "";
       });
     const f = this.find;
     if (!f.open || f.error || !this.query.value()) return view;
     const n = Math.min(f.matches.length, LIT_MOST);
     const light = (m, color) => {
-      const start = links?.start(m.start) ?? m.start, end = links?.end(m.end) ?? m.end;
-      if (end > start) view = view.highlight_range(start, end, color);
+      const start = Math.max(from, links?.start(m.start) ?? m.start);
+      const end = Math.min(to, links?.end(m.end) ?? m.end);
+      if (end > start) view = view.highlight_range(start - from, end - from, color);
     };
     for (let i = 0; i < n; i++) if (i !== f.at) light(f.matches[i], t.selection);
     const m = f.matches[f.at];

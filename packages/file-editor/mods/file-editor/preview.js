@@ -1,10 +1,39 @@
 // Preview files are staged under data/, where GPUI's image loader can read them.
 // Each version gets a new path so GPUI cannot reuse a texture from an earlier render.
 import { appHome, exec, home, window as app } from "herdr";
-import { mkdir, writeFile } from "fs/promises";
+import { mkdir, unlink, writeFile } from "fs/promises";
 
 const MAX_BYTES = 50 * 1024 * 1024;
 const RASTER = /\.(png|jpe?g|gif|webp|bmp|ico|icns|tiff?|hei[cf]|avif)$/i;
+// Keep an automatically loaded Markdown asset below Core's 8 MiB stdout limit.
+const MAX_INLINE_BYTES = 8 * 1024 * 1024 - 1;
+const MAX_INLINE_PIXELS = 40_000_000;
+const INLINE_FORMAT = {
+  png: "png", jpg: "jpeg", jpeg: "jpeg", gif: "gif", webp: "webp", bmp: "bmp", ico: "ico",
+  icns: "icns", tif: "tiff", tiff: "tiff", heic: "heic", heif: "heic", avif: "avif",
+};
+const PROJECT_IMAGE = `
+base=$(realpath -- "$1") && [ -d "$base" ] || exit 1
+root=$base
+if worktree=$(git -C "$base" rev-parse --show-toplevel 2>/dev/null); then
+  worktree=$(realpath -- "$worktree") || exit 1
+  case "$base/" in "\${worktree%/}/"*) root=$worktree ;; esac
+fi
+[ "$root" != / ] || exit 1
+file=$(realpath -- "$2") || exit 1
+case "$file" in "\${root%/}/"*) ;; *) exit 1 ;; esac
+[ -f "$file" ] || exit 1
+exec 3<"$file" || exit 1
+if [ "$(uname)" = Darwin ]; then
+  [ -f /dev/fd/3 ] && [ "$(realpath -- "$file")" = "$file" ] || exit 1
+  descriptor=$(stat -L -f '%i %z %m %c' -- /dev/fd/3) && named=$(stat -L -f '%i %z %m %c' -- "$file") || exit 1
+  [ "$descriptor" = "$named" ] || exit 1
+else
+  fd="/proc/$$/fd/3"
+  opened=$(realpath -- "$fd") && [ -f "$fd" ] || exit 1
+  case "$opened" in "\${root%/}/"*) ;; *) exit 1 ;; esac
+fi
+exec head -c "$3" <&3`;
 const STAT = `if [ ! -f "$1" ]; then exit 2; fi
 if [ "$(uname)" = Darwin ]; then
   stat -L -f '%z %d %i %.9Fm %.9Fc' "$1"
@@ -43,7 +72,7 @@ export async function stamp(path, on) {
 
 function cacheRoot() { return `${appHome()}/data/file-editor-preview`; }
 
-async function directory() {
+export async function directory() {
   const root = cacheRoot();
   await mkdir(root, { recursive: true });
   return checked("mktemp", ["-d", `${root}/preview.XXXXXXXX`], { timeout: 3000 });
@@ -115,6 +144,39 @@ export async function readMedia(path, on, kind, info, previous, page) {
   }
 }
 
+export async function readMarkdownImage(folder, path, on, current) {
+  if (format(path) !== "image") throw new Error("Only raster files can be previewed inline");
+  const extension = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
+  const dir = await directory();
+  let retained = false;
+  try {
+    if (!current()) return null;
+    const source = `${dir}/file.${extension}`;
+    const copy = `if [ -n "$1" ]; then
+  hc exec --on "$1" --timeout 12 -- sh -c "$2" markdown-image "$3" "$4" "$6" > "$5"
+else
+  sh -c "$2" markdown-image "$3" "$4" "$6" > "$5"
+fi`;
+    const r = await exec("sh", ["-c", copy, "markdown-image-copy", on ?? "", PROJECT_IMAGE, folder, path, source,
+      String(MAX_INLINE_BYTES + 1)], { timeout: on ? 15000 : 5000 });
+    if (r.code !== 0) throw new Error("Image is missing, unreadable, or outside the document's project");
+    if (!current()) return null;
+    if ((await stamp(source, null))?.size > MAX_INLINE_BYTES) {
+      throw new Error("This image exceeds the 8 MiB inline preview limit");
+    }
+    if (!current()) return null;
+    const media = await raster(source, dir, INLINE_FORMAT[extension]);
+    await unlink(source);
+    if (current()) {
+      retained = true;
+      return { ...media, dir };
+    }
+    return null;
+  } finally {
+    if (!retained) await discard(dir);
+  }
+}
+
 async function pdfPage(media, requested) {
   const page = Math.max(1, Math.min(media.pages, requested));
   if (media.page === page) return media;
@@ -138,30 +200,41 @@ async function pngSize(file) {
   return { width, height };
 }
 
-async function raster(source, dir) {
+async function raster(source, dir, inlineFormat = null) {
   // Header-only probes can succeed for broken images. Decode to a bounded PNG before
   // giving anything to GPUI, whose image element has no load/error callback.
-  const file = `${dir}/image.png`, first = `${source}[0]`;
+  const file = `${dir}/image.png`, first = `${inlineFormat ? inlineFormat + ":" : ""}${source}[0]`;
+  const sizeLimit = (width, height) => {
+    if (inlineFormat && width * height > MAX_INLINE_PIXELS) throw new RangeError("This image is too large to decode inline");
+  };
   if (app()?.platform === "macos") {
     try {
-      const output = await checked("sips", ["-g", "pixelWidth", "-g", "pixelHeight", source], { timeout: 4000 });
+      const output = await checked("sips", ["-g", "pixelWidth", "-g", "pixelHeight", "-g", "format", source], { timeout: 4000 });
       const width = Number(/pixelWidth:\s*(\d+)/.exec(output)?.[1]);
       const height = Number(/pixelHeight:\s*(\d+)/.exec(output)?.[1]);
-      if (width && height) {
+      const detected = /format:\s*(\w+)/.exec(output)?.[1];
+      if (width && height && (!inlineFormat || detected === inlineFormat)) {
+        sizeLimit(width, height);
         await checked("sips", ["-s", "format", "png", "-Z", "2400", source, "--out", file], { timeout: 8000 });
         const { width: displayWidth, height: displayHeight } = await pngSize(file);
         return { file, asset: asset(file), width, height, displayWidth, displayHeight };
       }
-    } catch { /* use ImageMagick for formats this macOS version cannot decode */ }
+    } catch (error) {
+      if (error instanceof RangeError) throw error;
+      // Use ImageMagick for formats this macOS version cannot decode.
+    }
   }
+  const limits = inlineFormat ? ["-limit", "memory", "256MiB", "-limit", "map", "256MiB", "-limit", "disk", "0"] : [];
   try {
-    const output = await checked("magick", ["identify", "-ping", "-format", "%w %h", first], { timeout: 4000 });
+    const output = await checked("magick", ["identify", ...limits, "-ping", "-format", "%w %h", first], { timeout: 4000 });
     const [width, height] = output.split(/\s+/).map(Number);
     if (!width || !height) throw new Error("Missing image dimensions");
-    await checked("magick", [first, "-resize", "2400x2400>", file], { timeout: 8000 });
+    sizeLimit(width, height);
+    await checked("magick", [...limits, first, "-resize", "2400x2400>", file], { timeout: 8000 });
     const { width: displayWidth, height: displayHeight } = await pngSize(file);
     return { file, asset: asset(file), width, height, displayWidth, displayHeight };
-  } catch {
+  } catch (error) {
+    if (error instanceof RangeError) throw error;
     throw new Error("This image could not be decoded");
   }
 }
