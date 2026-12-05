@@ -487,8 +487,8 @@ export default class FileEditor extends View {
     if (d.of) return this.look(d.of, cx);
     if (previews.binary(d.kind)) return this.refreshPreview(d, cx);
     this.measure(d, cx);
-    if (d.preview && this.shown(d)) this.refreshPreview(d, cx);
-    else if (d.markdown && this.pageBeside(d)) this.refreshMarkdown(d, cx);
+    const page = d.markdown && this.pageBeside(d);
+    if ((d.preview && this.shown(d)) || (page && this.shown(page))) this.refreshPreview(d, cx);
     if (!d.state || d.looking || d.saving || d.csvEdit || d.notice === "changed") return;
     const path = d.path;
     d.looking = true;
@@ -534,7 +534,7 @@ export default class FileEditor extends View {
     });
   }
 
-  refreshMarkdown(d, cx, force = false) {
+  refreshMarkdown(d, cx, mode) {
     if (!d.markdown) return;
     let preview = d.markdownPreview;
     if (preview?.source !== d.text) {
@@ -545,7 +545,7 @@ export default class FileEditor extends View {
       preview = d.markdownPreview = { source: d.text, links, blocks, paths };
       this.indexPreviewMatches(d);
     }
-    if (preview.paths.length) prepareMedia(d, preview.paths, cx, force);
+    if (preview.paths.length) prepareMedia(d, preview.paths, cx, mode);
   }
 
   clearMarkdown(d, cx) {
@@ -556,10 +556,14 @@ export default class FileEditor extends View {
 
   // Text previews use the draft. Raster and PDF data is refreshed when the file changes.
   refreshPreview(d, cx, force = false) {
+    d = d.of ?? d;
+    if (!this.docs.includes(d)) return;
+    if (d.markdown && d.state && (d.preview || this.pageBeside(d))) {
+      return this.refreshMarkdown(d, cx, force ? "reload" : "check");
+    }
     const { kind, path, on, text } = d, binary = previews.binary(kind);
-    if (!this.docs.includes(d) || (!binary && (!d.preview || !d.state))) return;
+    if (!binary && (!d.preview || !d.state)) return;
     if (kind === "csv") { this.loadCsv(d); return; }
-    if (kind === "markdown") return this.refreshMarkdown(d, cx, force);
     if (!binary && kind !== "svg" && kind !== "html") return;
     if (d.previewJob) {
       if ((force && kind !== "image") || path !== d.previewJob.path || kind !== d.previewJob.kind || (!binary && text !== d.previewJob.text)) d.previewAgain = true;

@@ -36,9 +36,56 @@ test("definitions whose scope needs the native parser keep the full document tog
     "> [guide]:\n>   https://example.com\n>   \"A nested title\"",
     "[guide]: https://example.com\n  \"A title on another line\"",
     "[the\n guide]: https://example.com",
+    "[the \\]\n guide]: https://example.com",
+    "[the\n complete\n guide]: https://example.com",
+    "> - [guide]: https://example.com",
     "[   ]: https://example.com",
   ];
   for (const source of examples) assert.equal(scanMarkdownImages(`![Figure](img.png)\n\n${source}`), null, source);
+});
+
+test("bracket-colon text in prose and code spans does not suppress a standalone image", () => {
+  const prose = "A closing ]: in prose.\n\n- For example, `buffer[i]:` is part of this line.";
+  const [before, image] = scanMarkdownImages(`${prose}\n\n![Figure](figure.png)`);
+  assert.equal(before.text, `${prose}\n\n`);
+  assert.equal(image.path, "figure.png");
+});
+
+test("unfinished brackets and wrapped links leave standalone images visible", () => {
+  const prose = "[TODO\nreview text\n\nAn unrelated ]: in prose.\n\n[An ordinary\nwrapped link](https://example.com)";
+  const [before, image] = scanMarkdownImages(`${prose}\n\n![Figure](figure.png)`);
+  assert.equal(before.text, `${prose}\n\n`);
+  assert.equal(image.path, "figure.png");
+});
+
+test("only possible reference definitions on long lines prevent image promotion", () => {
+  const paragraph = "An ordinary description of the project. ".repeat(2000) + "[";
+  const figure = "![Figure](figure.png)";
+  const [before, image] = scanMarkdownImages(`[TODO\n${paragraph}\n\n${figure}`);
+  assert.equal(before.text, `[TODO\n${paragraph}\n\n`);
+  assert.equal(image.path, "figure.png");
+
+  const url = "https://example.com/guide?q=" + "topic%20".repeat(1000);
+  for (const label of ["[project guide]", "[project\n guide]"]) {
+    assert.equal(scanMarkdownImages(`${figure}\n\n${label}: ${url}`), null);
+  }
+});
+
+test("inline math and invalid backtick fence metadata do not hide later definitions", () => {
+  const backtick = String.fromCharCode(96);
+  const definition = "[guide]: https://example.com";
+  const text = ["Read [guide].", "![Figure](figure.png)", "$$x^2$$", `${backtick.repeat(3)}bad${backtick}info`, definition].join("\n\n");
+  const [before, image, after] = scanMarkdownImages(text);
+  assert.equal(before.text, `${definition}\n\nRead [guide].\n\n`);
+  assert.equal(image.path, "figure.png");
+  assert.equal(after.text.slice(after.prefixLength), text.slice(image.end));
+});
+
+test("literal HTML requires an exact raw-text closing tag before an image is promoted", () => {
+  const literal = "<pre>\n\n</pre >\n\n![Example](literal.png)\n\n</TEXTAREA>";
+  const [before, image] = scanMarkdownImages(`${literal}\n\n![Figure](figure.png)`);
+  assert.equal(before.text, `${literal}\n\n`);
+  assert.equal(image.path, "figure.png");
 });
 
 test("fences, tables, containers, links and unsafe destinations stay in the native Markdown", () => {
@@ -50,7 +97,7 @@ test("fences, tables, containers, links and unsafe destinations stay in the nati
     "[![Linked](image.png)](https://example.com)",
     "![Reference][figure]",
     `${tick.repeat(4)}md\n\n![Code](ignore.png)\n\n${tick.repeat(3)}\n\n![Still code](ignore.png)\n\n${tick.repeat(4)}`,
-    "~~~\n\n![Tilde](ignore.png)\n\n~~~",
+    "~~~about~code\n\n![Tilde](ignore.png)\n\n~~~",
     "$$\n\n![Math](ignore.png)\n\n$$",
     "    ![Indented code](ignore.png)",
     "<script>\n\n![Raw block](ignore.png)\n\n</script>",
