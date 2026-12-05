@@ -29,9 +29,6 @@ licensed under the Apache License, Version 2.0:
 The optional native indent-guide patch changes the Apache-2.0 gpui-base editor
 from longbridge/gpui-kit as vendored in Herdr 0.1.19.
 
-File Editor bundles mdast-util-from-markdown and its dependencies. Their license
-and copyright notices are in packages/file-editor/mods/file-editor/vendor/markdown-parser.LICENSE.txt.
-
 The full layout also includes Back and forward from PostHog/herdr and Quick
 Actions from dougcunha/herdr-mods. Each is distributed under its MIT license
 in the corresponding mod folder.

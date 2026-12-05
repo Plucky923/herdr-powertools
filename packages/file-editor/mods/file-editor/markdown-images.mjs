@@ -1,102 +1,109 @@
-import { fromMarkdown, toMarkdown } from "./vendor/markdown-parser.mjs";
-
 // The same raster extensions as the editor's image preview in preview.js.
 const RASTER = /\.(png|jpe?g|gif|webp|bmp|ico|icns|tiff?|hei[cf]|avif)$/i;
 const SCHEME = /^[a-z][a-z\d+.-]*:/i;
+const BLANK = /^[ \t]*$/;
+const FENCE = /^ {0,3}(\x60{3,}|~{3,}|\${2,})/;
+const HTML = /^ {0,3}(<!--|<!\[CDATA\[|<\?|<![a-z]|<(script|pre|style|textarea)(?=[ \t/>]|$))/i;
+const HTML_END = { "<!--": /-->/, "<![CDATA[": /\]\]>/, "<?": /\?>/ };
+const PATH = String.raw`(?:<([^<>\\]+)>|((?:[^\s()<>\\]|\([^\s()<>\\]*\))+))`;
+const TITLE = String.raw`(?:[ \t]+(?:"[^"\\]*"|'[^'\\]*'|\([^()\\]*\)))?`;
+const IMAGE = new RegExp(String.raw`^!\[([^\[\]\\]*)\]\([ \t]*` + PATH + TITLE + String.raw`[ \t]*\)[ \t]*$`);
+const DEFINITION = new RegExp(String.raw`^\[([A-Za-z0-9_.: -]{1,999})\]:[ \t]*` + PATH + TITLE + String.raw`[ \t]*$`);
+const MAX_MARKUP_LINE = 4096;
+const MAX_IMAGES = 32;
+const SCAN_BUDGET_MS = 250;
 
-function relativeRaster(url) {
-  if (!url || SCHEME.test(url)) return null;
-  let path = url.split(/[?#]/, 1)[0];
+function relativeRaster(destination) {
+  if (SCHEME.test(destination) || /&(?:#\w+|[a-z][a-z0-9]+);/i.test(destination)) return null;
+  let path = destination.split(/[?#]/, 1)[0];
   try { path = decodeURIComponent(path); } catch { /* Leave literal percent characters intact. */ }
   if (SCHEME.test(path) || /^(?:\/|~\/)|[\\\u0000-\u001f\u007f]/.test(path) || !RASTER.test(path)) return null;
   return path;
 }
 
-function url(node, definitions) {
-  return node.url ?? definitions.get(node.identifier)?.url;
-}
+// Promote only single-line paragraphs whose surrounding context is clear.
+// Let TextView parse every other Markdown construct in the original source.
+export function scanMarkdownImages(display) {
+  if (!display.includes("![")) return null;
+  const breaks = /[\r\n]+/g, nextBlank = /[ \t]*(?:\r|\n|$)/y;
+  const images = [], definitions = [];
+  const deadline = performance.now() + SCAN_BUDGET_MS;
+  let previousBlank = true, previousDefinition = false, fence = null, htmlEnd = null;
 
-function standaloneImage(paragraph, definitions) {
-  if (paragraph.type !== "paragraph" || paragraph.children.length !== 1) return null;
-  const [child] = paragraph.children;
-  let image = child, href;
-  if (child.type === "link" || child.type === "linkReference") {
-    if (child.children.length !== 1) return null;
-    href = url(child, definitions);
-    if (!href || !/^https?:\/\/[^\s]+$/i.test(href)) return null;
-    [image] = child.children;
-  }
-  if (image.type !== "image" && image.type !== "imageReference") return null;
-  const path = relativeRaster(url(image, definitions));
-  if (!path) return null;
-  const alt = image.alt?.replace(/\s+/g, " ").trim() ?? "";
-  return { type: "image", path, alt, ...(href ? { href } : {}) };
-}
+  for (let offset = 0, lines = 0; offset < display.length;) {
+    // Leave time for the rest of the editor's task before Herdr's interrupt.
+    if ((++lines & 511) === 0 && performance.now() >= deadline) return null;
+    const start = offset === 0 && display.charCodeAt(0) === 0xfeff ? 1 : offset;
+    const lineBreak = breaks.exec(display);
+    const end = lineBreak?.index ?? display.length;
+    offset = lineBreak ? breaks.lastIndex : display.length;
+    const line = display.slice(start, end);
+    const separator = lineBreak?.[0] ?? "";
+    const blankAfter = separator.length > (separator.startsWith("\r\n") ? 2 : 1);
+    const afterBlank = previousBlank, afterDefinition = previousDefinition;
+    const blank = BLANK.test(line);
+    previousBlank = blank || blankAfter;
+    previousDefinition = false;
+    if (blank) continue;
 
-function footnoteLabel(reference) {
-  const children = [{ type: "text", value: `[${reference.identifier}]` }];
-  return toMarkdown({ type: "root", children: [{ type: "paragraph", children }] }).trimEnd();
-}
-
-export function imageBlockPlan(text) {
-  const bom = text.charCodeAt(0) === 0xfeff ? 1 : 0;
-  const document = fromMarkdown(text.slice(bom));
-  const range = node => [node.position.start.offset + bom, node.position.end.offset + bom];
-  const definitions = new Map(), footnotes = new Map(), references = [];
-  const pending = [...document.children].reverse();
-  while (pending.length) {
-    const node = pending.pop();
-    if (node.type === "definition" && !definitions.has(node.identifier)) definitions.set(node.identifier, node);
-    if (node.type === "footnoteDefinition" && !footnotes.has(node.identifier)) footnotes.set(node.identifier, node);
-    if (node.type === "linkReference" || node.type === "imageReference" || node.type === "footnoteReference") references.push(node);
-    if (node.children) for (let i = node.children.length - 1; i >= 0; i--) pending.push(node.children[i]);
-  }
-
-  const images = [];
-  for (const paragraph of document.children) {
-    const image = standaloneImage(paragraph, definitions);
-    if (!image) continue;
-    const [start, end] = range(paragraph.children[0]);
-    images.push({ ...image, start, end });
-  }
-  if (!images.length) return { blocks: [], definitions: [] };
-
-  const blocks = [], definitionTexts = [], indexes = new Map();
-  let cursor = 0;
-  function appendText(start, end) {
-    if (start >= end) return;
-    const outside = new Set(), footnoteLabels = [];
-    while (cursor < references.length && range(references[cursor])[0] < end) {
-      const reference = references[cursor++];
-      const [first, last] = range(reference);
-      if (first < start || last > end) continue;
-      const isFootnote = reference.type === "footnoteReference", key = reference.identifier;
-      const definition = (isFootnote ? footnotes : definitions).get(key);
-      if (!definition) continue;
-      const [definitionStart, definitionEnd] = range(definition);
-      if (definitionStart >= start && definitionEnd <= end) continue;
-      if (isFootnote) {
-        // A visible footnote definition stays in its own source block.
-        footnoteLabels.push([first, last, footnoteLabel(reference)]);
-        continue;
-      }
-      // Each TextView has its own scope. Prepend the document's first definition ahead of any duplicate in this block.
-      if (!indexes.has(key)) {
-        indexes.set(key, definitionTexts.length);
-        definitionTexts.push(toMarkdown({ type: "root", children: [definition] }));
-      }
-      outside.add(indexes.get(key));
+    if (htmlEnd) {
+      if (htmlEnd.test(line)) htmlEnd = null;
+      continue;
     }
-    blocks.push({ type: "text", start, end, ...(outside.size ? { definitions: [...outside] } : {}),
-      ...(footnoteLabels.length ? { footnotes: footnoteLabels } : {}) });
-  }
+    const marker = FENCE.exec(line)?.[1];
+    if (fence) {
+      if (marker?.[0] === fence[0] && marker.length >= fence.length && BLANK.test(line.trimStart().slice(marker.length))) fence = null;
+      continue;
+    }
+    if (marker) { fence = marker; continue; }
+    const html = HTML.exec(line);
+    if (html) {
+      const close = html[2] ? new RegExp('</' + html[2] + '[ \t]*>', "i") : (HTML_END[html[1].toUpperCase()] ?? />/);
+      if (!close.test(line.slice(html[0].length))) htmlEnd = close;
+      continue;
+    }
 
-  let offset = 0;
-  for (const image of images) {
-    appendText(offset, image.start);
-    blocks.push(image);
-    offset = image.end;
+    if (afterDefinition && /^[ \t]*["'(]/.test(line)) return null;
+    if (line.includes("]:")) {
+      // Footnotes, multiline definitions and uncertain containers need the whole document.
+      if (line.length > MAX_MARKUP_LINE || !(afterBlank || afterDefinition) || /[\u0000-\u0008\u000b-\u001f\u007f]/.test(line)) return null;
+      if (!DEFINITION.exec(line)?.[1].trim()) return null;
+      definitions.push(line);
+      previousDefinition = !blankAfter;
+      continue;
+    }
+
+    // Keep the remaining images inside the native text view after the last image block.
+    if (images.length === MAX_IMAGES || !afterBlank || !line.startsWith("![") || line.length > MAX_MARKUP_LINE) continue;
+    if (!blankAfter) {
+      nextBlank.lastIndex = offset;
+      if (!nextBlank.test(display)) continue;
+    }
+    const image = IMAGE.exec(line);
+    if (!image) continue;
+    const path = relativeRaster(image[2] ?? image[3]);
+    if (!path) continue;
+    images.push({ type: "image", start, end, path, alt: image[1].trim() });
   }
-  appendText(offset, text.length);
-  return { blocks, definitions: definitionTexts };
+  if (!images.length || performance.now() >= deadline) return null;
+
+  // TextViews have independent reference scopes. Copy the original definitions in order,
+  // with a linear bound on total copied text even in documents with many images and links.
+  const prefix = definitions.length ? definitions.join("\n") + "\n\n" : "";
+  if (prefix.length * (images.length + 1) > Math.max(display.length, 16384)) return null;
+  const blocks = [];
+  function appendText(start, end) {
+    if (start === end) return;
+    const bom = start === 0 && display.charCodeAt(0) === 0xfeff ? 1 : 0;
+    const text = display.slice(start, start + bom) + prefix + display.slice(start + bom, end);
+    blocks.push({ type: "text", start, end, text, prefixLength: prefix.length });
+  }
+  let start = 0;
+  for (const image of images) {
+    appendText(start, image.start);
+    blocks.push(image);
+    start = image.end;
+  }
+  appendText(start, display.length);
+  return blocks;
 }

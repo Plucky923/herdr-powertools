@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { find, markdownLinks, previewHighlights } from "./edit.js";
-import { imageBlockPlan } from "./markdown-images.mjs";
+import { scanMarkdownImages } from "./markdown-images.mjs";
 
 const source = readFileSync(new URL("../../../../README.md", import.meta.url), "utf8");
 const links = markdownLinks(source);
 const display = links?.text ?? source;
-const { blocks } = imageBlockPlan(display);
+const blocks = scanMarkdownImages(display);
 
 test("the Markdown highlight limit applies to the document and keeps a later active match", () => {
   const { matches } = find(source, "e", {});

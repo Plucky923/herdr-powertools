@@ -1,121 +1,117 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { blockDisplayOffset, blockSourceOffset, renderImageBlocks } from "./markdown-blocks.js";
-import { imageBlockPlan } from "./markdown-images.mjs";
-import { fromMarkdown } from "./vendor/markdown-parser.mjs";
+import { scanMarkdownImages } from "./markdown-images.mjs";
 
-test("a linked image preserves its Unicode source range and cross-block references", () => {
-  const image = "[![图 &amp; 📷][figure]][example]";
-  const text = [
-    "\ufeff# See the [guide] and ![remote][badge].",
-    "",
-    image,
-    "",
-    "[guide]: https://example.com/guide",
-    "[badge]: https://example.com/badge.svg",
-    "[figure]: <../images/示例%20(2).PNG> \"Example figure\"",
-    "[example]: https://example.com/figure",
-  ].join("\r\n");
-  const { blocks, definitions } = imageBlockPlan(text);
-  assert.deepEqual(blocks.map(block => block.type), ["text", "image", "text"]);
-  const [before, figure, after] = blocks;
-  assert.equal(before.start, 0);
-  assert.equal(before.end, figure.start);
-  assert.equal(after.start, figure.end);
-  assert.equal(after.end, text.length);
-  assert.equal(text.slice(figure.start, figure.end), image);
-  assert.equal(figure.path, "../images/示例 (2).PNG");
-  assert.equal(figure.alt, "图 & 📷");
-  assert.equal(figure.href, "https://example.com/figure");
-  assert.deepEqual(before.definitions.map(index => definitions[index].trimEnd()), [
-    "[guide]: https://example.com/guide", "[badge]: https://example.com/badge.svg",
-  ]);
-  const [rendered] = renderImageBlocks(text, { blocks, definitions });
-  assert.equal(fromMarkdown(rendered.text).children.at(-1).type, "heading");
-  assert.equal(blockSourceOffset(rendered, rendered.text.indexOf("See")), text.indexOf("See"));
+test("standalone pictures retain their exact UTF-16 offsets across CRLF and Unicode", () => {
+  const image = '![图 📷](<../images/示例%20(2).PNG> "A title")';
+  const text = ["\ufeff# Start 📖", "", image, "", "![Next](./diagram_(2).webp)", "", "Finish"].join("\r\n");
+  const blocks = scanMarkdownImages(text);
+  const first = text.indexOf(image);
+  assert.deepEqual(blocks[1], {
+    type: "image", start: first, end: first + image.length, path: "../images/示例 (2).PNG", alt: "图 📷",
+  });
+  assert.equal(blocks[3].path, "./diagram_(2).webp");
+  assert.equal(blocks[0].text, "\ufeff# Start 📖\r\n\r\n");
+  assert.equal(blocks.at(-1).end, text.length);
+  for (let i = 1; i < blocks.length; i++) assert.equal(blocks[i - 1].end, blocks[i].start);
 });
 
-test("the first definition wins across images, including multiline definitions inside quotes", () => {
-  const text = [
-    "> [guide]:\n>   https://example.com/first\n>   \"First title\"",
-    "![Figure](figure.png)",
-    "Read the [manual][guide].",
-    "[guide]: https://example.com/second",
-  ].join("\n\n");
-  const [before, figure, after] = renderImageBlocks(text, imageBlockPlan(text));
-  assert.equal(before.text, text.slice(0, figure.start));
-  const ast = fromMarkdown(after.text);
-  assert.equal(ast.children[0].type, "definition");
-  assert.equal(ast.children[0].url, "https://example.com/first");
-  assert.equal(ast.children[0].title, "First title");
-  assert.equal(ast.children[1].children[1].type, "linkReference");
-  assert.equal(ast.children[2].url, "https://example.com/second");
-  const offset = text.indexOf("manual");
-  assert.equal(after.text.slice(blockDisplayOffset(after, offset), blockDisplayOffset(after, offset + 6)), "manual");
-  assert.equal(blockSourceOffset(after, blockDisplayOffset(after, offset)), offset);
-  assert.equal(blockSourceOffset(after, 2), after.start);
+test("the first simple link definition remains first in both text views", () => {
+  const first = '[guide]: https://example.com/first "Guide"';
+  const second = '[GUIDE]: https://example.com/second';
+  const text = ["\ufeff# Read [the guide][guide]", first, "![Figure](img.png)", second, "See the [guide]."].join("\n\n");
+  const [before, image, after] = scanMarkdownImages(text);
+  const prefix = `${first}\n${second}\n\n`;
+  assert.equal(before.prefixLength, prefix.length);
+  assert.equal(after.prefixLength, prefix.length);
+  assert.equal(before.text, "\ufeff" + prefix + text.slice(1, image.start));
+  assert.equal(after.text, prefix + text.slice(image.end));
+  assert.equal(before.text.indexOf("Read") - before.prefixLength, text.indexOf("Read"));
 });
 
-test("footnote definitions and images stay in order, with only out-of-block labels rendered as plain text", () => {
-  const text = [
-    "Intro 📖[^NOTE] and [guide]. Keep the literal \x60[^local]\x60.",
-    "![Figure](figure.png)",
-    "After the figure[^local].",
-    "[^note]: The first note.\r\n\r\n    Its second paragraph.",
-    "[^local]: The nearby note.",
-    "[guide]: https://example.com/guide",
-  ].join("\r\n\r\n");
-  const blocks = renderImageBlocks(text, imageBlockPlan(text));
-  assert.deepEqual(blocks.map(block => block.type), ["text", "image", "text"]);
-  const [before, figure, after] = blocks;
-  const lead = fromMarkdown(before.text).children[1].children;
-  assert.equal(lead[0].value, "Intro 📖[note] and ");
-  assert.equal(lead[1].type, "linkReference");
-  assert.equal(lead[3].type, "inlineCode");
-  assert.equal(lead[3].value, "[^local]");
-  assert.equal(after.text, text.slice(figure.end));
-  const tail = fromMarkdown(after.text).children;
-  assert.equal(tail[0].children[1].type, "footnoteReference");
-  assert.deepEqual(tail.filter(node => node.type === "footnoteDefinition").map(node => node.identifier), ["note", "local"]);
-  const start = text.indexOf("[^NOTE]"), end = start + "[^NOTE]".length;
-  assert.equal(before.text.slice(blockDisplayOffset(before, start), blockDisplayOffset(before, end)), "\\[note]");
-  for (const offset of [start, start + 2, end, text.indexOf("guide")]) {
-    assert.equal(blockSourceOffset(before, blockDisplayOffset(before, offset)), offset);
-  }
-  assert.equal(blockSourceOffset({ start: 0, end: 20 }, 7), 7);
+test("definitions whose scope needs the native parser keep the full document together", () => {
+  const examples = [
+    "Read [guide] or see the note[^extra].\n\n[^extra]: More detail.",
+    "> [guide]:\n>   https://example.com\n>   \"A nested title\"",
+    "[guide]: https://example.com\n  \"A title on another line\"",
+    "[the\n guide]: https://example.com",
+    "[   ]: https://example.com",
+  ];
+  for (const source of examples) assert.equal(scanMarkdownImages(`![Figure](img.png)\n\n${source}`), null, source);
 });
 
-test("embedded images and unsupported destinations stay together in Markdown", () => {
+test("fences, tables, containers, links and unsafe destinations stay in the native Markdown", () => {
+  const tick = String.fromCharCode(96);
   const markdown = [
-    "- ![List](list.png)",
-    "> ![Quote](quote.png)",
-    "| Status |\n| --- |\n| ![Table](table.png) |",
-    "[Read more ![Label](label.png)](https://example.com)",
-    "[![Linked elsewhere](image.png)](relative.md)",
-    "~~~\n![Code](nested.png)\n~~~",
-    "`![Inline code](code.png)`",
+    "- ![List](list.png)\n\n  ![List paragraph](nested.png)",
+    "> ![Quote](quote.png)\n>\n> ![Quote paragraph](nested.png)",
+    "| Status |\n| --- |\n![Table](table.png)",
+    "[![Linked](image.png)](https://example.com)",
+    "![Reference][figure]",
+    `${tick.repeat(4)}md\n\n![Code](ignore.png)\n\n${tick.repeat(3)}\n\n![Still code](ignore.png)\n\n${tick.repeat(4)}`,
+    "~~~\n\n![Tilde](ignore.png)\n\n~~~",
+    "$$\n\n![Math](ignore.png)\n\n$$",
+    "    ![Indented code](ignore.png)",
+    "<script>\n\n![Raw block](ignore.png)\n\n</script>",
+    "<!--\n\n![Image in comment](ignore.png)\n\n-->",
+    `${tick}![Inline code](ignore.png)${tick}`,
+    "![Setext heading](ignore.png)\n---",
     "![Vector](figure.svg)",
     "![Absolute](/absolute.png)",
     "![Encoded absolute](%2fabsolute.png)",
+    "![Encoded scheme](https%3a/example.com/image.png)",
     "![Home](~/image.png)",
     "![File](file:local.png)",
     "![HTTPS](https://example.com/image.png)",
     "![Network](//example.com/image.png)",
   ].join("\n\n");
-  assert.deepEqual(imageBlockPlan(markdown), { blocks: [], definitions: [] });
-  const text = `${markdown}\n\n![Caption](local.png)`;
-  const { blocks } = imageBlockPlan(text);
+  assert.equal(scanMarkdownImages(markdown), null);
+  const blocks = scanMarkdownImages(`${markdown}\n\n![Caption](local.png)`);
   assert.deepEqual(blocks.map(block => block.type), ["text", "image"]);
-  assert.equal(text.slice(blocks[0].start, blocks[0].end), `${markdown}\n\n`);
+  assert.equal(blocks[0].text, `${markdown}\n\n`);
 });
 
-test("the Power Tools README supplies real figures at their original offsets", () => {
+test("the first 32 images stay inline and the remaining source keeps later link definitions", () => {
+  const figure = "![Figure](figure.png)";
+  const extra = "![Also Figure](figure.png)";
+  const definition = "[guide]: https://example.com/guide";
+  const text = ["Read the [guide].", ...Array(32).fill(figure), extra, definition].join("\n\n");
+  const blocks = scanMarkdownImages(text);
+  const images = blocks.filter(block => block.type === "image"), tail = blocks.at(-1);
+  assert.equal(images.length, 32);
+  assert.ok(images.every(block => text.slice(block.start, block.end) === figure));
+  assert.equal(tail.start, images.at(-1).end);
+  assert.equal(tail.text.slice(tail.prefixLength), text.slice(tail.start));
+  assert.ok(tail.text.includes(extra));
+  assert.ok(blocks[0].text.startsWith(`${definition}\n\n`));
+});
+
+test("large definition prefixes stay in a single native view", () => {
+  const definitions = Array.from({ length: 75 }, (_, i) => `[guide-${i}]: https://example.com/reference/${i}`).join("\n");
+  const figure = "![Figure](figure.png)\n\n";
+  assert.equal(scanMarkdownImages(figure.repeat(12) + definitions), null);
+});
+
+test("long runs of mixed blank lines retain their source range", () => {
+  const before = "Start" + "\r\n\n\r".repeat(99990);
+  const image = "![Figure](figure.png)";
+  const text = before + image + "\r\n\r\nFinish";
+  const [lead, figure, tail] = scanMarkdownImages(text);
+  assert.equal(lead.text, before);
+  assert.equal(figure.start, before.length);
+  assert.equal(figure.end, before.length + image.length);
+  assert.equal(tail.text, "\r\n\r\nFinish");
+});
+
+test("the Power Tools README displays its standalone screenshots at their original offsets", () => {
   const text = readFileSync(new URL("../../../../README.md", import.meta.url), "utf8");
-  const { blocks } = imageBlockPlan(text);
+  const blocks = scanMarkdownImages(text);
   const images = blocks.filter(block => block.type === "image");
-  assert.ok(images.length > 1);
-  for (const block of images) assert.match(text.slice(block.start, block.end), /^!?\[/);
+  const screenshots = [...text.matchAll(/^!\[[^\n]*\]\((docs\/images\/[^()\s]+)\)$/gm)].map(match => match[1]);
+  assert.ok(screenshots.length > 0);
+  assert.deepEqual(images.map(image => image.path), screenshots.slice(0, 32));
+  for (const image of images) assert.match(text.slice(image.start, image.end), /^!\[/);
   assert.equal(blocks[0].start, 0);
   assert.equal(blocks.at(-1).end, text.length);
   for (let i = 1; i < blocks.length; i++) assert.equal(blocks[i - 1].end, blocks[i].start);

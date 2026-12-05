@@ -1,6 +1,10 @@
 # Herdr Power Tools
 
-Keep an agent's terminal, the file it is changing, and the Git diff side by side in [Herdr](https://herdr.dev). Install the whole workspace or pick the tools you need.
+## Stay close to the code while agents write it.
+
+Power Tools adds an editor, project search and Git review to [Herdr](https://herdr.dev), so you can stop switching to VS Code to see what the agents did. Install the whole workspace or pick the tools you need.
+
+It is not an IDE. It covers what a session with an agent needs: reading the code, reviewing the change, making a small fix and committing it. If you write most of your code by hand, keep your IDE open. If you never read what an agent writes, you won't need this.
 
 ![Herdr Power Tools showing a weekly usage forecast, project folders and a Git graph](docs/images/power-tools.webp)
 
@@ -97,6 +101,7 @@ See each space’s branch, agents and containers. Drag a space into a folder and
 
 - **From a terminal:** Cmd-click `src/app.ts:42:7` and it opens at that line and column.
 - **Previews:** Markdown, images, PDF, CSV, SVG and HTML, with file details in the footer.
+- **Two files at once:** <kbd>Cmd</kbd>+<kbd>\\</kbd> or a dragged tab puts a file on a second side, beside the first or under it. Markdown can show its preview there while you type.
 - **Since the last commit:** a strip beside the text marks the lines added, changed and deleted.
 - **The usual tools:** find and replace, several cursors, line and comment commands.
 
@@ -265,7 +270,7 @@ python3 docs/sync-mods.py
 
 The `packages/`, `docs/` and other repository files left in the home can then be deleted.
 
-To keep those copies in step with git, turn on the repository's hooks once in each clone: `git config core.hooksPath .githooks`. After a pull, a checkout or a rebase they sync the home. Before a push they check that the home holds what the checkout does (`python3 docs/sync-mods.py --check`), that shared helper copies match (`python3 docs/check-shared.py`), that the tests of every package the push changes pass, and that the gallery files are up to date; `git push --no-verify` skips the checks.
+To keep those copies in step with git, turn on the repository's hooks once in each clone: `git config core.hooksPath .githooks`. After a pull, a checkout or a rebase they sync the home. Before a push they check that the home holds what the checkout does (`python3 docs/sync-mods.py --check`), that shared helper copies match (`python3 docs/check-shared.py`), that the tests of every package the push changes pass, and that the gallery files are up to date; `git push --no-verify` skips the checks. The home holds the main checkout's copies: in a linked worktree (`git worktree add`) the hooks neither sync it nor compare it, unless `POWERTOOLS_SYNC=1` is set.
 
 The gallery check needs Pillow. Set it up once from the repository root so Herdr and your terminal use the same Python for the gallery check.
 
