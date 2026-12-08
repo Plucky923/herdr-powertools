@@ -248,7 +248,7 @@ Open **Packages** and choose **Update all** to update installed mods and layouts
 
 ### Dependencies and layout placement
 
-- The collection was built against Herdr 0.1.20. The layout needs 0.1.19 or later (its options and the program-colored tabs and pane headers).
+- The collection was built against Herdr 0.1.21. The layout needs 0.1.19 or later (its options and the program-colored tabs and pane headers).
 - `file-explorer`, `project-search`, `go-to-file`, `editor-links` and `git-panel` open files in `file-editor`. `git-panel` needs `git-diff`, which is what a click on a file opens.
 - `project-search` and `go-to-file` need [ripgrep](https://github.com/BurntSushi/ripgrep) (`brew install ripgrep`), also on another machine whose project is searched. `agent-usage` needs `node`. The Git panel's GitHub marks need [`gh`](https://cli.github.com), and its message writer `claude` or `codex`.
 - `editor-links` is turned on by the layout's `"link_handlers": ["editor-links"]` (Herdr adds it to a layout of your own the first time it sees the mod).
